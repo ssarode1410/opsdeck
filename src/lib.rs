@@ -370,6 +370,7 @@ pub mod triage {
 pub mod logs {
     use regex::Regex;
     use serde_json::Value;
+    use std::cmp::Reverse;
     use std::collections::HashMap;
     use std::fs;
     use std::path::PathBuf;
@@ -503,7 +504,7 @@ pub mod logs {
                 }
             }
             let mut sorted: Vec<(String, usize)> = pattern_counts.into_iter().collect();
-            sorted.sort_by_key(|a| std::cmp::Reverse(a.1));
+            sorted.sort_by_key(|a| Reverse(a.1));
             sorted.truncate(6);
             self.top_errors = sorted;
         }
@@ -556,7 +557,9 @@ pub mod logs {
         }
 
         pub fn export_rca_markdown(&self) -> Result<PathBuf, String> {
-            let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+            let home = std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .unwrap_or_else(|_| ".".into());
             let out_path = PathBuf::from(home).join("opsdeck-rca.md");
             let mut md = String::new();
             md.push_str("# Incident Root Cause Analysis (RCA)\n\n");
@@ -666,6 +669,7 @@ pub mod preflight {
             let is_docker = fname.starts_with("Dockerfile");
             let is_ci = is_yaml
                 && (rel.contains(".github/workflows")
+                    || rel.contains(".github\\workflows")
                     || fname.contains("azure-pipelines")
                     || fname.contains("gitlab-ci"));
 
@@ -839,6 +843,7 @@ pub mod preflight {
 pub mod drills {
     use std::collections::HashMap;
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::process::Command;
@@ -855,9 +860,15 @@ pub mod drills {
         pub hint_capacity_config: &'static str,
     }
 
+    fn drills_base() -> PathBuf {
+        std::env::temp_dir().join("opsdeck-drills")
+    }
+
     fn scores_path() -> PathBuf {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-        PathBuf::from(home).join(".config/opsdeck/scores.json")
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_else(|_| ".".into());
+        PathBuf::from(home).join(".config").join("opsdeck").join("scores.json")
     }
 
     pub fn load_scores() -> HashMap<String, u64> {
@@ -906,7 +917,7 @@ pub mod drills {
                 workspace: "/tmp/opsdeck-drills/worker",
                 hint_networking: "No ports are in conflict — this is a local filesystem lock.",
                 hint_permissions: "File permissions are normal; check the PID inside `worker.lock` with `ps -p`.",
-                hint_capacity_config: "PID 999999 does not exist. Remove `/tmp/opsdeck-drills/worker/worker.lock` while keeping `worker.conf`.",
+                hint_capacity_config: "PID 999999 does not exist. Remove `worker.lock` while keeping `worker.conf`.",
             },
             DrillScenario {
                 id: "bad-upstream",
@@ -914,7 +925,7 @@ pub mod drills {
                 category: "Networking",
                 symptom: "Nginx returns 502 Bad Gateway. Backend listens on 127.0.0.1:8080, check upstream.conf.",
                 workspace: "/tmp/opsdeck-drills/nginx",
-                hint_networking: "Inspect `/tmp/opsdeck-drills/nginx/upstream.conf` — it points to port 9999 instead of 8080.",
+                hint_networking: "Inspect `upstream.conf` — it points to port 9999 instead of 8080.",
                 hint_permissions: "File is readable/writable by your user.",
                 hint_capacity_config: "Also fix the missing trailing semicolon: `server 127.0.0.1:8080;`.",
             },
@@ -922,11 +933,11 @@ pub mod drills {
                 id: "log-bloat",
                 title: "Log Directory Bloat Cleanup",
                 category: "Capacity",
-                symptom: "Alert: `/tmp/opsdeck-drills/varlog` filled with rotated `.log.old` archives. Clean them without touching `current.log`.",
+                symptom: "Alert: log directory filled with rotated `.log.old` archives. Clean them without touching `current.log`.",
                 workspace: "/tmp/opsdeck-drills/varlog",
                 hint_networking: "Not a network issue.",
-                hint_permissions: "Your user owns all files in `/tmp/opsdeck-drills/varlog`.",
-                hint_capacity_config: "Remove all `*.log.old` files (`rm /tmp/opsdeck-drills/varlog/*.log.old`) and keep `current.log`.",
+                hint_permissions: "Your user owns all files in the drill log directory.",
+                hint_capacity_config: "Remove all `*.log.old` files and keep `current.log`.",
             },
             DrillScenario {
                 id: "docker-oom",
@@ -952,24 +963,32 @@ pub mod drills {
     }
 
     pub fn start_drill(id: &str) -> Result<String, String> {
-        let base = PathBuf::from("/tmp/opsdeck-drills");
+        let base = drills_base();
         match id {
             "perm-lockout" => {
-                let dir = base.join("app");
-                fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-                let file = dir.join("service.conf");
-                let _ = fs::set_permissions(&file, fs::Permissions::from_mode(0o644));
-                fs::write(&file, "PORT=8080\nENV=production\n").map_err(|e| e.to_string())?;
-                fs::set_permissions(&file, fs::Permissions::from_mode(0o000))
-                    .map_err(|e| e.to_string())?;
-                Ok("Incident active in /tmp/opsdeck-drills/app — open a terminal and fix it!".into())
+                #[cfg(unix)]
+                {
+                    let dir = base.join("app");
+                    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                    let file = dir.join("service.conf");
+                    let _ = fs::set_permissions(&file, fs::Permissions::from_mode(0o644));
+                    fs::write(&file, "PORT=8080\nENV=production\n").map_err(|e| e.to_string())?;
+                    fs::set_permissions(&file, fs::Permissions::from_mode(0o000))
+                        .map_err(|e| e.to_string())?;
+                    Ok(format!("Incident active in {} — open a terminal and fix it!", dir.display()))
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = base;
+                    Err("perm-lockout drill requires Linux/macOS POSIX permissions".into())
+                }
             }
             "stale-lock" => {
                 let dir = base.join("worker");
                 fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
                 fs::write(dir.join("worker.conf"), "CONCURRENCY=4\n").map_err(|e| e.to_string())?;
                 fs::write(dir.join("worker.lock"), "999999\n").map_err(|e| e.to_string())?;
-                Ok("Incident active in /tmp/opsdeck-drills/worker — diagnose and resolve!".into())
+                Ok(format!("Incident active in {} — diagnose and resolve!", dir.display()))
             }
             "bad-upstream" => {
                 let dir = base.join("nginx");
@@ -979,7 +998,7 @@ pub mod drills {
                     "upstream app_backend {\n    server 127.0.0.1:9999\n}\n",
                 )
                 .map_err(|e| e.to_string())?;
-                Ok("Incident active in /tmp/opsdeck-drills/nginx — fix upstream.conf!".into())
+                Ok(format!("Incident active in {} — fix upstream.conf!", dir.display()))
             }
             "log-bloat" => {
                 let dir = base.join("varlog");
@@ -989,7 +1008,7 @@ pub mod drills {
                     fs::write(dir.join(format!("app-{i}.log.old")), "OLD ARCHIVE\n")
                         .map_err(|e| e.to_string())?;
                 }
-                Ok("Incident active in /tmp/opsdeck-drills/varlog — reclaim space safely!".into())
+                Ok(format!("Incident active in {} — reclaim space safely!", dir.display()))
             }
             "docker-oom" => {
                 let _ = Command::new("docker").args(["rm", "-f", "opsdeck-drill-oom"]).output();
@@ -1038,10 +1057,10 @@ pub mod drills {
     }
 
     pub fn verify_drill(id: &str) -> Result<String, String> {
-        let base = PathBuf::from("/tmp/opsdeck-drills");
+        let base = drills_base();
         match id {
             "perm-lockout" => {
-                let file = base.join("app/service.conf");
+                let file = base.join("app").join("service.conf");
                 let content = fs::read_to_string(&file)
                     .map_err(|_| "Still unreadable! service.conf cannot be opened.".to_string())?;
                 if content.contains("PORT=8080") {
@@ -1061,7 +1080,7 @@ pub mod drills {
                 Ok("PASS: Stale lockfile cleared and worker.conf is intact.".into())
             }
             "bad-upstream" => {
-                let content = fs::read_to_string(base.join("nginx/upstream.conf"))
+                let content = fs::read_to_string(base.join("nginx").join("upstream.conf"))
                     .map_err(|_| "upstream.conf not found.".to_string())?;
                 if content.contains("127.0.0.1:8080;") {
                     Ok("PASS: upstream.conf points to 127.0.0.1:8080; with valid syntax.".into())
